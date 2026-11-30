@@ -1,0 +1,43 @@
+"$schema" = 'https://starship.rs/config-schema.json'
+
+add_newline=true
+
+format = """
+$hostname\
+$directory\
+$fill\
+$all\
+$line_break\
+$character"""
+
+
+[fill]
+symbol = " "
+#format = '$all$hostname$directory$character'
+
+#right_format = """$all"""
+
+
+[hostname]
+ssh_only=false
+format='[$hostname]($style):'
+
+
+[git_branch]
+format = '[$branch(:$remote_branch)]($style) ' 
+
+
+[python]
+format = '[${symbol}${pyenv_prefix}(${version} )(\($virtualenv\) )]($style) '
+
+[git_status]
+untracked="?${count}"
+
+[conda]
+format = '[$environment]($style) '
+
+[nodejs]
+disabled = true
+
+[profiles]
+transient = "[❯](bold purple) "
