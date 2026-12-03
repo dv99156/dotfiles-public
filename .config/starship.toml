@@ -1,6 +1,6 @@
 "$schema" = 'https://starship.rs/config-schema.json'
 
-add_newline=true
+#add_newline=true
 
 format = """
 $hostname\
@@ -21,6 +21,7 @@ symbol = " "
 [hostname]
 ssh_only=false
 format='[$hostname]($style):'
+style = "bold color_yellow"
 
 
 [git_branch]
@@ -30,8 +31,6 @@ format = '[$branch(:$remote_branch)]($style) '
 [python]
 format = '[${symbol}${pyenv_prefix}(${version} )(\($virtualenv\) )]($style) '
 
-[git_status]
-untracked="?${count}"
 
 [conda]
 format = '[$environment]($style) '
@@ -41,3 +40,37 @@ disabled = true
 
 [profiles]
 transient = "[❯](bold purple) "
+
+
+#palette = "gruvbox_dark"
+palette = "tokyo_night"
+
+[palettes.gruvbox_dark]
+color_fg0 = "#fbf1c7"
+color_bg1 = "#3c3836"
+color_bg3 = "#665c54"
+color_blue = "#458588"
+color_aqua = "#689d6a"
+color_green = "#98971a"
+color_orange = "#d65d0e"
+color_purple = "#b16286"
+color_red = "#cc241d"
+color_yellow = "#d79921"
+
+[palettes.tokyo_night]
+bg = "#1a1b26"
+fg = "#c0caf5"
+blue = "#7aa2f7"
+cyan = "#7dcfff"
+green = "#9ece6a"
+purple = "#bb9af7"
+red = "#f7768e"
+yellow = "#e0af68"
+comment = "#565f89"
+
+[directory]
+style = "bold color_blue"
+
+[git_status]
+untracked = "?${count}"
+style = "bold color_orange"
