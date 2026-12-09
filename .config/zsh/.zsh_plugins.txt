@@ -2,7 +2,7 @@
 #
 # .zsh_plugins.txt - antidote plugins file
 #
-mattmc3/starship-ftl post:"ftl-prompt starship; ftl-transient on"
+#mattmc3/starship-ftl post:"ftl-prompt starship; ftl-transient on"
 # Completions
 mattmc3/ez-compinit
 zsh-users/zsh-completions kind:fpath path:src

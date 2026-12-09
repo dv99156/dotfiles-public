@@ -14,8 +14,7 @@ export ZDOTDIR=${ZDOTDIR:-$XDG_CONFIG_HOME/zsh}
 # Ensure path arrays do not contain duplicates.
 typeset -gU path fpath
 
-export GOROOT=$HOME/.local/go
-# Set the list of directories that zsh searches for commands.
+
 path=(
   $HOME/{,s}bin(N)
   $HOME/.local/{,s}bin(N)
@@ -25,3 +24,4 @@ path=(
   $HOME/.local/share/gem/ruby/3.3.0/bin(N)
   $path
 )
+export PATH
