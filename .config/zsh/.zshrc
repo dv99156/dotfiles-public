@@ -9,8 +9,6 @@
 
 # Lazy-load (autoload) Zsh function files from a directory.
 ZFUNCDIR=${ZDOTDIR:-$HOME}/.zfunctions
-SESH=~/.zsh/completions
-fpath=($SESH $ZFUNCDIR $fpath)
 autoload -Uz $ZFUNCDIR/*(.:t)
 
 # Set any zstyles you might use for configuration.
@@ -35,6 +33,8 @@ done
 unset _rc
 
 # To customize prompt, run `p10k configure` or edit .p10k.zsh.
-eval "$(zoxide init zsh)"
 eval "$(starship init zsh)"
+
+
+
 
