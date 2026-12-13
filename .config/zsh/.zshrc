@@ -32,6 +32,23 @@ for _rc in ${ZDOTDIR:-$HOME}/.zshrc.d/*.zsh; do
 done
 unset _rc
 
+zmodload zsh/datetime
+
+# Ensure truecolor support inside terminal emulators and Neovim PTYs
+export COLORTERM=truecolor
+
+autoload -Uz add-zsh-hook
+add-zsh-hook chpwd _osc7_cwd
+_osc7_cwd
+# Zsh plugin styling (Tokyo Night parity)
+ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=#565f89'
+typeset -A ZSH_HIGHLIGHT_STYLES
+ZSH_HIGHLIGHT_STYLES[command]='fg=#7aa2f7'
+ZSH_HIGHLIGHT_STYLES[builtin]='fg=#7dcfff'
+ZSH_HIGHLIGHT_STYLES[alias]='fg=#9ece6a'
+ZSH_HIGHLIGHT_STYLES[function]='fg=#bb9af7'
+ZSH_HIGHLIGHT_STYLES[path]='fg=#e0af68,underline'
+ZSH_HIGHLIGHT_STYLES[unknown-token]='fg=#f7768e,bold'
 # To customize prompt, run `p10k configure` or edit .p10k.zsh.
 eval "$(starship init zsh)"
 

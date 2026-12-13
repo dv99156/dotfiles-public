@@ -6,23 +6,106 @@
 --
 -- Or remove existing autocmds by their group name (which is prefixed with `lazyvim_` for the defaults)
 -- e.g. vim.api.nvim_del_augroup_by_name("lazyvim_wrap_spell")
-local interactive_shell = vim.env.SHELL or "/usr/bin/zsh"
--- Or use your portable Zsh wrapper if preferred:
--- local interactive_shell = vim.fn.expand("~/zsh-portable/bin/zsh-env")
+
+local function open_term_file_in_editor()
+  local cfile = vim.fn.expand("<cfile>")
+  if cfile == "" then
+    return
+  end
+
+  -- Extract optional :line or :line:col suffix (e.g., lua/config/autocmds.lua:42)
+  local raw_path, line_num = cfile:match("^(.-):(%d+):?%d*$")
+  raw_path = raw_path or cfile
+
+  -- Resolve relative paths against the terminal's live OSC 7 directory
+  local term_dir = vim.b.osc7_dir or vim.fn.getcwd(0)
+  local full_path = raw_path:sub(1, 1) == "/" and raw_path or (term_dir .. "/" .. raw_path)
+  full_path = vim.fn.fnamemodify(full_path, ":p")
+
+  if vim.fn.filereadable(full_path) == 0 then
+    vim.notify("File not found: " .. full_path, vim.log.levels.WARN)
+    return
+  end
+
+  -- Find an existing non-terminal, non-floating window on the current tabpage
+  local target_win = nil
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local cfg = vim.api.nvim_win_get_config(win)
+    local buf = vim.api.nvim_win_get_buf(win)
+    if cfg.relative == "" and vim.bo[buf].buftype == "" then
+      target_win = win
+      break
+    end
+  end
+
+  -- If the terminal is the only normal window, open a new split
+  if not target_win then
+    vim.cmd("topleft vsplit")
+    target_win = vim.api.nvim_get_current_win()
+  else
+    vim.api.nvim_set_current_win(target_win)
+  end
+
+  vim.cmd.edit(vim.fn.fnameescape(full_path))
+  if line_num then
+    pcall(vim.api.nvim_win_set_cursor, target_win, { tonumber(line_num), 0 })
+    vim.cmd("normal! zz")
+  end
+end
+
+local term_group = vim.api.nvim_create_augroup("term_osc7_cwd", { clear = true })
 
 vim.api.nvim_create_autocmd("TermOpen", {
-  group = vim.api.nvim_create_augroup("force_default_shell_term", { clear = true }),
-  pattern = "term://*//bin/sh",
+  group = term_group,
   callback = function(ev)
-    -- Only replace bare :terminal / nvim +terminal buffers (not :! or plugin jobs)
-    local bufname = vim.api.nvim_buf_get_name(ev.buf)
-    if bufname:match(":/bin/sh$") then
-      vim.schedule(function()
-        if vim.api.nvim_buf_is_valid(ev.buf) then
-          vim.cmd("enew | bwipeout! " .. ev.buf)
-          vim.fn.termopen(interactive_shell)
-          vim.cmd("startinsert")
-        end
+    -- Performance mods: strip editor overhead on terminal buffers
+    vim.opt_local.scrollback = 2000
+    vim.opt_local.undofile = false
+    vim.opt_local.swapfile = false
+    vim.opt_local.spell = false
+    vim.opt_local.foldmethod = "manual"
+    vim.bo[ev.buf].syntax = ""
+    pcall(vim.treesitter.stop, ev.buf)
+
+    vim.b[ev.buf].osc7_dir = vim.fn.getcwd(0)
+
+    -- Open filename (and optional :line) under cursor in an adjacent editor window
+    vim.keymap.set("n", "gf", open_term_file_in_editor, {
+      buffer = ev.buf,
+      silent = true,
+      desc = "Open file under cursor in adjacent editor window",
+    })
+
+    vim.keymap.set("n", "gF", open_term_file_in_editor, {
+      buffer = ev.buf,
+      silent = true,
+      desc = "Open file:line under cursor in adjacent editor window",
+    })
+  end,
+})
+
+vim.api.nvim_create_autocmd("TermRequest", {
+  group = term_group,
+  callback = function(ev)
+    local req = ev.data.sequence or ""
+    local path = req:match("^\027?%]7;file://[^/]*(/.*)$")
+    if not path then
+      return
+    end
+
+    -- Decode %XX hex sequences back to literal characters
+    path = path:gsub("%%(%x%x)", function(hex)
+      return string.char(tonumber(hex, 16))
+    end)
+
+    if vim.fn.isdirectory(path) == 1 then
+      vim.b[ev.buf].osc7_dir = path
+      if vim.api.nvim_get_current_buf() == ev.buf then
+        vim.cmd.lcd(vim.fn.fnameescape(path))
+      end
+      vim.cmd("redrawstatus")
+      pcall(function()
+        require("lualine").refresh({ place = { "statusline" } })
       end)
     end
   end,

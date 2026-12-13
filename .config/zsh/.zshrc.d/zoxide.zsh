@@ -1,2 +1,3 @@
-(( $+commands[zoxide] )) || return 1
-eval $(zoxide init zsh)
+if (( $+commands[zoxide] )); then
+  eval "$(zoxide init zsh)"
+fi
