@@ -44,3 +44,6 @@ vim.keymap.set({ "n", "t" }, "<C-w>z", function()
     zoomed = true
   end
 end, { desc = "Toggle pane zoom" })
+if vim.loader then
+  vim.loader.enable(false)
+end
