@@ -83,7 +83,29 @@ vim.api.nvim_create_autocmd("TermOpen", {
     })
   end,
 })
+vim.api.nvim_create_autocmd("TermOpen", {
+  group = vim.api.nvim_create_augroup("OptimizeTerminalPerf", { clear = true }),
+  callback = function(ev)
+    -- Cap scrollback (default is 10,000; lower to 2,000–5,000 for heavy build logs)
+    vim.opt_local.scrollback = 3000
+    vim.opt_local.number = false
+    vim.opt_local.relativenumber = false
+    vim.opt_local.signcolumn = "no"
+    vim.opt_local.cursorline = false
+    vim.opt_local.spell = false
+    vim.opt_local.undofile = false
+    vim.opt_local.swapfile = false
+    vim.opt_local.bufhidden = "hide"
 
+    -- Disable syntax and Tree-sitter highlighting on the terminal buffer
+    vim.bo[ev.buf].syntax = "off"
+    pcall(vim.treesitter.stop, ev.buf)
+
+    -- Disable snacks.nvim indent/scope animations on terminal buffers
+    vim.b[ev.buf].snacks_indent = false
+    vim.b[ev.buf].snacks_scope = false
+  end,
+})
 vim.api.nvim_create_autocmd("TermRequest", {
   group = term_group,
   callback = function(ev)
