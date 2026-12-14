@@ -50,6 +50,14 @@ ZSH_HIGHLIGHT_STYLES[function]='fg=#bb9af7'
 ZSH_HIGHLIGHT_STYLES[path]='fg=#e0af68,underline'
 ZSH_HIGHLIGHT_STYLES[unknown-token]='fg=#f7768e,bold'
 # To customize prompt, run `p10k configure` or edit .p10k.zsh.
+bindkey -v 
+export KEYTIMEOUT=1
+
+if [[ "${widgets[zle-keymap-select]#user:}" == "starship_zle-keymap-select" || \
+      "${widgets[zle-keymap-select]#user:}" == "starship_zle-keymap-select-wrapped" ]]; then
+    zle -N zle-keymap-select ""
+fi
+eval "$(starship init zsh)"
 eval "$(starship init zsh)"
 
 
