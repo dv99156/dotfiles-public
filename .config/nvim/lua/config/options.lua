@@ -24,3 +24,16 @@
 -- end
 --
 -- vim.opt.clipboard = "unnamedplus"
+vim.opt.sessionoptions = {
+  "buffers",
+  "curdir",
+  "folds",
+  "globals",
+  "help",
+  "localoptions",
+  "options",
+  "tabpages",
+  "terminal",
+  "winpos",
+  "winsize",
+}

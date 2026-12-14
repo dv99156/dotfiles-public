@@ -110,3 +110,31 @@ vim.api.nvim_create_autocmd("TermRequest", {
     end
   end,
 })
+-- Continuously persist session layout as buffers, splits, tabs, or cwd change
+local session_save_timer = vim.uv.new_timer()
+
+vim.api.nvim_create_autocmd({ "BufAdd", "BufDelete", "WinNew", "WinClosed", "TabNew", "TabClosed", "DirChanged" }, {
+  group = vim.api.nvim_create_augroup("AutoSavePersistenceSession", { clear = true }),
+  callback = function()
+    -- Skip saving when on the Snacks/Alpha dashboard or when no real file buffers are open
+    if vim.bo.filetype == "snacks_dashboard" or vim.bo.filetype == "alpha" then
+      return
+    end
+    local listed = vim.fn.getbufinfo({ buflisted = 1 })
+    if #listed == 0 or (#listed == 1 and listed[1].name == "") then
+      return
+    end
+
+    session_save_timer:stop()
+    session_save_timer:start(
+      500,
+      0,
+      vim.schedule_wrap(function()
+        local ok, persistence = pcall(require, "persistence")
+        if ok then
+          persistence.save()
+        end
+      end)
+    )
+  end,
+})
