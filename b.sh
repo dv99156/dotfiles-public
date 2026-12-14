@@ -1,3 +1,6 @@
+
+
+
 mkdir -p ~/.local/bin ~/.local/opt/nvim-glibc/lib /tmp/nvim-bundle
 cd /tmp/nvim-bundle
 
