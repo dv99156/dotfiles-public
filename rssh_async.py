@@ -1,13 +1,13 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python#!/usr/bin/env python3
 """
 Single-connection multiplexed SSH client + Windows clipboard FIFO bridge using AsyncSSH.
+Compatible with Python 3.8+.
 Authenticates once (supports keyboard-interactive and password) and opens two SSH2 channels:
   1. Background exec channel serving ~/.local/state/winclip/{req,res}.fifo on RHEL
   2. Foreground interactive PTY shell
 """
 
 import asyncio
-import asyncssh
 import base64
 import ctypes
 import msvcrt
@@ -16,6 +16,16 @@ import shutil
 import signal
 import sys
 import time
+import traceback
+from typing import List, Optional, Sequence, Tuple
+
+try:
+    import asyncssh
+except ImportError as exc:
+    print(
+        f"Error: asyncssh is not installed in {sys.executable}: {exc}", file=sys.stderr
+    )
+    sys.exit(1)
 
 REMOTE_FIFO_LOOP = r"""
 set -eu
@@ -40,17 +50,13 @@ done
 
 
 def read_secret_win32(prompt: str) -> str:
-    """
-    Read a line from the Windows console using msvcrt.getwch() without echo.
-    Consumes CR/LF cleanly so simulated keyboard macros never leave stray newlines.
-    """
+    """Read a secret line from the Windows console without echo."""
     sys.stdout.write(prompt)
     sys.stdout.flush()
-    chars: list[str] = []
+    chars: List[str] = []
     while True:
         ch = msvcrt.getwch()
         if ch in ("\r", "\n"):
-            # Drain paired '\n' if '\r\n' was injected
             if ch == "\r" and msvcrt.kbhit():
                 nxt = msvcrt.getwch()
                 if nxt != "\n":
@@ -58,12 +64,12 @@ def read_secret_win32(prompt: str) -> str:
             sys.stdout.write("\r\n")
             sys.stdout.flush()
             return "".join(chars)
-        if ch == "\x03":  # Ctrl+C
+        if ch == "\x03":
             raise KeyboardInterrupt
-        if ch in ("\b", "\x7f"):  # Backspace
+        if ch in ("\b", "\x7f"):
             if chars:
                 chars.pop()
-        elif ch in ("\x00", "\xe0"):  # Ignore extended key prefix + scan code
+        elif ch in ("\x00", "\xe0"):
             if msvcrt.kbhit():
                 msvcrt.getwch()
         else:
@@ -74,7 +80,7 @@ def read_visible_win32(prompt: str) -> str:
     """Read an echoed line cleanly from the Windows console."""
     sys.stdout.write(prompt)
     sys.stdout.flush()
-    chars: list[str] = []
+    chars: List[str] = []
     while True:
         ch = msvcrt.getwch()
         if ch in ("\r", "\n"):
@@ -161,7 +167,8 @@ class ConsoleState:
 
 class InteractiveClient(asyncssh.SSHClient):
     def __init__(self) -> None:
-        self._password: str | None = None
+        super().__init__()
+        self._password: Optional[str] = None
         self._kbdint_done = False
         self._password_done = False
 
@@ -170,12 +177,18 @@ class InteractiveClient(asyncssh.SSHClient):
             self._password = read_secret_win32(prompt)
         return self._password
 
-    def kbdint_auth_requested(self) -> str | None:
+    def kbdint_auth_requested(self) -> Optional[str]:
         if self._kbdint_done:
             return None
         return ""
 
-    def kbdint_challenge_received(self, name, instructions, lang, prompts):
+    def kbdint_challenge_received(
+        self,
+        name: str,
+        instructions: str,
+        lang: str,
+        prompts: Sequence[Tuple[str, bool]],
+    ) -> List[str]:
         if name:
             print(name, flush=True)
         if instructions:
@@ -183,7 +196,7 @@ class InteractiveClient(asyncssh.SSHClient):
         if not prompts:
             return []
 
-        responses = []
+        responses: List[str] = []
         for prompt, echo in prompts:
             if echo:
                 responses.append(read_visible_win32(prompt))
@@ -192,7 +205,7 @@ class InteractiveClient(asyncssh.SSHClient):
                 responses.append(self._get_password(prompt))
         return responses
 
-    def password_auth_requested(self) -> str | None:
+    def password_auth_requested(self) -> Optional[str]:
         if self._password_done:
             return None
         self._password_done = True
@@ -291,8 +304,8 @@ async def run(target: str, debug: bool = False) -> None:
     if debug:
         asyncssh.set_debug_level(2)
 
-    user = None
-    port = None
+    user: Optional[str] = None
+    port: Optional[int] = None
     host = target
 
     if "@" in host:
@@ -304,12 +317,12 @@ async def run(target: str, debug: bool = False) -> None:
     ssh_config_path = os.path.expanduser("~/.ssh/config")
     config_files = [ssh_config_path] if os.path.exists(ssh_config_path) else ()
 
-    connect_kwargs: dict = {
+    connect_kwargs = {
         "client_factory": InteractiveClient,
         "keepalive_interval": 30,
         "config": config_files,
         "known_hosts": None,
-        "preferred_auth": ["keyboard-interactive", "password"],
+        "preferred_auth": ("keyboard-interactive", "password"),
     }
     if user:
         connect_kwargs["username"] = user
@@ -318,19 +331,15 @@ async def run(target: str, debug: bool = False) -> None:
 
     print(f"Connecting to {user or '(config/default user)'}@{host}...", flush=True)
 
-    try:
-        async with asyncssh.connect(host, **connect_kwargs) as conn:
-            clip_task = asyncio.create_task(clipboard_worker(conn))
-            try:
-                await interactive_shell(conn)
-            finally:
-                clip_task.cancel()
-    except asyncssh.PermissionDenied as exc:
-        print(f"\nAuthentication rejected by {host}: {exc}", file=sys.stderr)
-        sys.exit(1)
+    async with asyncssh.connect(host, **connect_kwargs) as conn:
+        clip_task = asyncio.create_task(clipboard_worker(conn))
+        try:
+            await interactive_shell(conn)
+        finally:
+            clip_task.cancel()
 
 
-if __name__ == "__main__":
+def main() -> None:
     args = [a for a in sys.argv[1:] if a != "--debug"]
     debug_flag = "--debug" in sys.argv[1:]
     if not args:
@@ -338,5 +347,17 @@ if __name__ == "__main__":
             "Usage: python rssh_async.py [--debug] [user@]host[:port]", file=sys.stderr
         )
         sys.exit(1)
+
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    asyncio.run(run(args[0], debug=debug_flag))
+    try:
+        asyncio.run(run(args[0], debug=debug_flag))
+    except asyncssh.PermissionDenied as exc:
+        print(f"\nAuthentication rejected: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
