@@ -78,8 +78,19 @@ EXT_KEYMAP = {
 
 
 def make_pipe_path(account_key: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", account_key)
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", account_key.lower())
     return rf"\\.\pipe\rssh_async_{safe}"
+
+
+def encode_frame(ftype: bytes, payload: bytes = b"") -> bytes:
+    return ftype + len(payload).to_bytes(4, "big") + payload
+
+
+async def read_frame(reader: asyncio.StreamReader) -> Tuple[bytes, bytes]:
+    ftype = await reader.readexactly(1)
+    length = int.from_bytes(await reader.readexactly(4), "big")
+    payload = await reader.readexactly(length) if length > 0 else b""
+    return ftype, payload
 
 
 def get_stored_password(account_key: str, reset: bool = False) -> Optional[str]:
@@ -335,7 +346,6 @@ async def handle_sftp_op(
             if op == "put":
                 if not os.path.exists(local_path):
                     raise FileNotFoundError(f"Local file not found: {local_path}")
-                # If remote_path ends with '/', append the local filename
                 if remote_path.endswith("/"):
                     remote_path = remote_path + os.path.basename(local_path)
                 await sftp.put(local_path, remote_path, preserve=True)
@@ -350,7 +360,7 @@ async def handle_sftp_op(
     except Exception as exc:
         resp = {"ok": False, "msg": str(exc)}
 
-    writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+    writer.write(encode_frame(b"J", json.dumps(resp).encode("utf-8")))
     await writer.drain()
 
 
@@ -361,10 +371,13 @@ async def handle_mux_client(
 ) -> None:
     """Dispatch secondary Named Pipe requests (interactive PTY tab or SFTP transfer)."""
     try:
-        header_line = await reader.readline()
-        if not header_line:
+        ftype, payload = await read_frame(reader)
+        if ftype != b"H":
+            writer.write(encode_frame(b"E", b"Invalid mux handshake frame"))
+            await writer.drain()
             return
-        meta = json.loads(header_line.decode("utf-8"))
+
+        meta = json.loads(payload.decode("utf-8"))
         op = meta.get("op", "shell")
 
         if op in ("put", "get"):
@@ -380,6 +393,10 @@ async def handle_mux_client(
             term_size=(cols, rows),
             encoding=None,
         ) as proc:
+            # Acknowledge PTY channel creation so secondary client knows attach succeeded
+            writer.write(encode_frame(b"O"))
+            await writer.drain()
+
             stop_event = asyncio.Event()
 
             async def ssh_to_pipe() -> None:
@@ -388,7 +405,7 @@ async def handle_mux_client(
                         data = await proc.stdout.read(4096)
                         if not data:
                             break
-                        writer.write(b"D" + len(data).to_bytes(4, "big") + data)
+                        writer.write(encode_frame(b"D", data))
                         await writer.drain()
                 except Exception:
                     pass
@@ -398,19 +415,13 @@ async def handle_mux_client(
             async def pipe_to_ssh() -> None:
                 try:
                     while not stop_event.is_set():
-                        frame_type = await reader.readexactly(1)
+                        frame_type, frame_data = await read_frame(reader)
                         if frame_type == b"D":
-                            length = int.from_bytes(await reader.readexactly(4), "big")
-                            payload = await reader.readexactly(length)
-                            proc.stdin.write(payload)
+                            proc.stdin.write(frame_data)
                             await proc.stdin.drain()
-                        elif frame_type == b"R":
-                            new_cols = int.from_bytes(
-                                await reader.readexactly(2), "big"
-                            )
-                            new_rows = int.from_bytes(
-                                await reader.readexactly(2), "big"
-                            )
+                        elif frame_type == b"R" and len(frame_data) == 4:
+                            new_cols = int.from_bytes(frame_data[:2], "big")
+                            new_rows = int.from_bytes(frame_data[2:], "big")
                             proc.change_terminal_size(new_cols, new_rows)
                         elif frame_type == b"Q":
                             break
@@ -424,8 +435,12 @@ async def handle_mux_client(
             await stop_event.wait()
             t1.cancel()
             t2.cancel()
-    except Exception:
-        pass
+    except Exception as exc:
+        try:
+            writer.write(encode_frame(b"E", str(exc).encode("utf-8")))
+            await writer.drain()
+        except Exception:
+            pass
     finally:
         try:
             writer.close()
@@ -463,20 +478,17 @@ async def run_sftp_via_mux(
     if streams is not None:
         reader, writer = streams
         try:
-            req = (
-                json.dumps(
-                    {"op": op, "local": local_path, "remote": remote_path}
-                ).encode("utf-8")
-                + b"\n"
-            )
-            writer.write(req)
+            hello = json.dumps(
+                {"op": op, "local": local_path, "remote": remote_path}
+            ).encode("utf-8")
+            writer.write(encode_frame(b"H", hello))
             await writer.drain()
-            line = await reader.readline()
-            if not line:
+            ftype, payload = await read_frame(reader)
+            if ftype != b"J":
                 raise RuntimeError(
-                    "Multiplexed pipe closed unexpectedly before SFTP response."
+                    f"Unexpected SFTP mux response: {payload.decode('utf-8', 'replace')}"
                 )
-            resp = json.loads(line.decode("utf-8"))
+            resp = json.loads(payload.decode("utf-8"))
             if resp.get("ok"):
                 print(resp.get("msg", "Transfer complete."))
                 return
@@ -520,19 +532,37 @@ async def attach_existing_mux(pipe_path: str) -> bool:
 
     stream_reader, stream_writer = streams
     cols, rows = shutil.get_terminal_size((120, 30))
-    hello = (
-        json.dumps(
-            {
-                "op": "shell",
-                "cols": cols,
-                "rows": rows,
-                "term": os.environ.get("TERM", "xterm-256color"),
-            }
-        ).encode("utf-8")
-        + b"\n"
-    )
-    stream_writer.write(hello)
-    await stream_writer.drain()
+    hello = json.dumps(
+        {
+            "op": "shell",
+            "cols": cols,
+            "rows": rows,
+            "term": os.environ.get("TERM", "xterm-256color"),
+        }
+    ).encode("utf-8")
+
+    try:
+        stream_writer.write(encode_frame(b"H", hello))
+        await stream_writer.drain()
+        ack_type, ack_payload = await asyncio.wait_for(
+            read_frame(stream_reader), timeout=5.0
+        )
+        if ack_type == b"E":
+            print(
+                f"Warning: mux attach rejected ({ack_payload.decode('utf-8', 'replace')}); opening new connection...",
+                file=sys.stderr,
+            )
+            stream_writer.close()
+            return False
+        if ack_type != b"O":
+            stream_writer.close()
+            return False
+    except Exception:
+        try:
+            stream_writer.close()
+        except Exception:
+            pass
+        return False
 
     console = ConsoleState()
     console.enter_raw()
@@ -544,18 +574,23 @@ async def attach_existing_mux(pipe_path: str) -> bool:
             out = sys.stdout.buffer
             try:
                 while not stop_event.is_set():
-                    frame_type = await stream_reader.readexactly(1)
+                    frame_type, data = await read_frame(stream_reader)
                     if frame_type == b"D":
-                        length = int.from_bytes(
-                            await stream_reader.readexactly(4), "big"
-                        )
-                        data = await stream_reader.readexactly(length)
                         out.write(data)
                         out.flush()
+                    elif frame_type == b"E":
+                        sys.stderr.write(
+                            f"\r\n[mux error: {data.decode('utf-8', 'replace')}]\r\n"
+                        )
+                        sys.stderr.flush()
+                        break
                     else:
                         break
-            except Exception:
+            except asyncio.IncompleteReadError:
                 pass
+            except Exception as exc:
+                sys.stderr.write(f"\r\n[mux read error: {exc}]\r\n")
+                sys.stderr.flush()
             finally:
                 stop_event.set()
 
@@ -565,12 +600,10 @@ async def attach_existing_mux(pipe_path: str) -> bool:
                 cur_size = shutil.get_terminal_size(last_size)
                 if cur_size != last_size:
                     last_size = cur_size
-                    frame = (
-                        b"R"
-                        + cur_size[0].to_bytes(2, "big")
-                        + cur_size[1].to_bytes(2, "big")
+                    payload = cur_size[0].to_bytes(2, "big") + cur_size[1].to_bytes(
+                        2, "big"
                     )
-                    stream_writer.write(frame)
+                    stream_writer.write(encode_frame(b"R", payload))
                     await stream_writer.drain()
                 await asyncio.sleep(0.25)
 
@@ -581,12 +614,10 @@ async def attach_existing_mux(pipe_path: str) -> bool:
                     if ch in (b"\x00", b"\xe0") and msvcrt.kbhit():
                         seq = EXT_KEYMAP.get(msvcrt.getch())
                         if seq:
-                            stream_writer.write(
-                                b"D" + len(seq).to_bytes(4, "big") + seq
-                            )
+                            stream_writer.write(encode_frame(b"D", seq))
                             await stream_writer.drain()
                         continue
-                    stream_writer.write(b"D" + len(ch).to_bytes(4, "big") + ch)
+                    stream_writer.write(encode_frame(b"D", ch))
                     await stream_writer.drain()
                 else:
                     await asyncio.sleep(0.005)
@@ -602,7 +633,8 @@ async def attach_existing_mux(pipe_path: str) -> bool:
     finally:
         console.restore()
         try:
-            stream_writer.write(b"Q")
+            stream_writer.write(encode_frame(b"Q"))
+            await stream_writer.drain()
             stream_writer.close()
         except Exception:
             pass
@@ -722,8 +754,11 @@ async def run(argv: List[str]) -> None:
                     ),
                     pipe_path,
                 )
-            except OSError:
-                pass
+            except OSError as exc:
+                print(
+                    f"Warning: could not start mux pipe ({exc}); continuing single-session.",
+                    file=sys.stderr,
+                )
 
         try:
             await interactive_shell(conn)
