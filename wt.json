@@ -59,3 +59,13 @@ Host *
       "colorScheme": "Tokyo Night Dark",
       "startingDirectory": "%USERPROFILE%"
     }
+
+
+DOS@echo off
+python "%USERPROFILE%\bin\rssh_async.py" %*
+Verification: Open cmd.exe or PowerShell and run rssh user@your-rhel-server to confirm rssh.bat connects immediately.2.Point your Windows Terminal profile to rssh.bat:settings.json.Update "commandline" in your "RHEL (rssh)" profile inside Windows Terminal settings.json (Ctrl+, -> Open JSON file) to invoke rssh.bat directly:JSON{
+  "name": "RHEL (rssh)",
+  "commandline": "\"%USERPROFILE%\\bin\\rssh.bat\" user@your-rhel-server",
+  "colorScheme": "Tokyo Night Dark",
+  "startingDirectory": "%USERPROFILE%"
+}
