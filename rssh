@@ -1,12 +1,25 @@
-rssh() {
-  local target="${1:?Usage: rssh user@host}"
-  mkdir -p "$HOME/.local/state"
+$RsshPython = "C:\Users\$env:USERNAME\miniconda3\envs\base\python.exe"  # Replace with your exact sys.executable path
+$RsshScript = Join-Path $env:USERPROFILE "bin\rssh_async.py"
 
-  # Avoid duplicate bridge processes for the same target host
-  if ! pgrep -f "winclip-bridge ${target}$" >/dev/null 2>&1; then
-    nohup "$HOME/bin/winclip-bridge" "$target" >"$HOME/.local/state/winclip-${target//[@:]/_}.log" 2>&1 &
-    disown
-  fi
+function rssh {
+    param([Parameter(Mandatory = $true, Position = 0)][string]$Target)
+    & $RsshPython $RsshScript $Target
+}
 
-  ssh "$target"
+function rput {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string]$LocalPath,
+        [Parameter(Mandatory = $true, Position = 1)][string]$RemotePath,
+        [Parameter(Mandatory = $true, Position = 2)][string]$Target
+    )
+    & $RsshPython $RsshScript --put $LocalPath $RemotePath $Target
+}
+
+function rget {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string]$RemotePath,
+        [Parameter(Mandatory = $true, Position = 1)][string]$LocalPath,
+        [Parameter(Mandatory = $true, Position = 2)][string]$Target
+    )
+    & $RsshPython $RsshScript --get $RemotePath $LocalPath $Target
 }
