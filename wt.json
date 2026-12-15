@@ -69,3 +69,6 @@ Verification: Open cmd.exe or PowerShell and run rssh user@your-rhel-server to c
   "colorScheme": "Tokyo Night Dark",
   "startingDirectory": "%USERPROFILE%"
 }
+
+@echo off
+python "%USERPROFILE%\bin\rssh_async.py" %*
