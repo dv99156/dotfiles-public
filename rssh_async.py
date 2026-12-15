@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Single-connection multiplexed SSH client + Windows clipboard FIFO bridge using AsyncSSH.
-Authenticates once (supports keyboard-interactive password) and opens two SSH2 channels:
+Authenticates once (supports keyboard-interactive and password) and opens two SSH2 channels:
   1. Background exec channel serving ~/.local/state/winclip/{req,res}.fifo on RHEL
   2. Foreground interactive PTY shell
 """
@@ -18,16 +18,6 @@ import signal
 import sys
 import time
 
-"""
-function rssh {
-    param(
-        [Parameter(Mandatory = $true, Position = 0)]
-        [string]$Target
-    )
-    python "$env:USERPROFILE\bin\rssh_async.py" $Target
-}
-python.exe "%USERPROFILE%\bin\rssh_async.py" user@your-rhel-serve
-                                                                     """
 REMOTE_FIFO_LOOP = r"""
 set -eu
 state_dir="$HOME/.local/state/winclip"
@@ -99,10 +89,7 @@ class ConsoleState:
         self.kernel32.GetConsoleMode(self.h_in, ctypes.byref(self.orig_in))
 
     def enter_raw(self) -> None:
-        # Enable ANSI/OSC escape sequence output (including OSC 52)
         self.kernel32.SetConsoleMode(self.h_out, self.orig_out.value | 0x0004)
-        # Disable line input (0x0002), echo (0x0004), and Ctrl+C signal processing (0x0001)
-        # so Ctrl+C is sent as \x03 to the remote PTY instead of killing Python
         raw_in = (self.orig_in.value & ~(0x0001 | 0x0002 | 0x0004)) | 0x0200
         self.kernel32.SetConsoleMode(self.h_in, raw_in)
 
@@ -112,20 +99,32 @@ class ConsoleState:
 
 
 class InteractiveClient(asyncssh.SSHClient):
-    def kbdint_auth_requested(self):
+    def __init__(self) -> None:
+        self._cached_password: str | None = None
+
+    def password_auth_requested(self) -> str:
+        if self._cached_password is None:
+            sys.stdout.flush()
+            self._cached_password = getpass.getpass("Password: ")
+        return self._cached_password
+
+    def kbdint_auth_requested(self) -> str:
         return ""
 
     def kbdint_challenge_received(self, name, instructions, lang, prompts):
         if name:
-            print(name)
+            print(name, flush=True)
         if instructions:
-            print(instructions)
+            print(instructions, flush=True)
         responses = []
         for prompt, echo in prompts:
+            sys.stdout.flush()
             if echo:
                 responses.append(input(prompt))
             else:
-                responses.append(getpass.getpass(prompt))
+                pw = getpass.getpass(prompt)
+                self._cached_password = pw
+                responses.append(pw)
         return responses
 
 
@@ -217,7 +216,10 @@ async def interactive_shell(conn: asyncssh.SSHClientConnection) -> None:
         console.restore()
 
 
-async def run(target: str) -> None:
+async def run(target: str, debug: bool = False) -> None:
+    if debug:
+        asyncssh.set_debug_level(2)
+
     user = None
     port = None
     host = target
@@ -235,26 +237,39 @@ async def run(target: str) -> None:
         "client_factory": InteractiveClient,
         "keepalive_interval": 30,
         "config": config_files,
-        "known_hosts": os.path.expanduser("~/.ssh/known_hosts")
-        if os.path.exists(os.path.expanduser("~/.ssh/known_hosts"))
-        else None,
+        "known_hosts": None,
+        "preferred_auth": ["keyboard-interactive", "password", "publickey"],
     }
     if user:
         connect_kwargs["username"] = user
     if port:
         connect_kwargs["port"] = port
 
-    async with asyncssh.connect(host, **connect_kwargs) as conn:
-        clip_task = asyncio.create_task(clipboard_worker(conn))
-        try:
-            await interactive_shell(conn)
-        finally:
-            clip_task.cancel()
+    print(f"Connecting to {user or '(config/default user)'}@{host}...", flush=True)
+
+    try:
+        async with asyncssh.connect(host, **connect_kwargs) as conn:
+            clip_task = asyncio.create_task(clipboard_worker(conn))
+            try:
+                await interactive_shell(conn)
+            finally:
+                clip_task.cancel()
+    except asyncssh.PermissionDenied as exc:
+        print(f"\nAuthentication rejected by {host}: {exc}", file=sys.stderr)
+        print(
+            "Tip: Verify you passed user@host (not just host) and retry with --debug.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python rssh_async.py [user@]host[:port]", file=sys.stderr)
+    args = [a for a in sys.argv[1:] if a != "--debug"]
+    debug_flag = "--debug" in sys.argv[1:]
+    if not args:
+        print(
+            "Usage: python rssh_async.py [--debug] [user@]host[:port]", file=sys.stderr
+        )
         sys.exit(1)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    asyncio.run(run(sys.argv[1]))
+    asyncio.run(run(args[0], debug=debug_flag))
