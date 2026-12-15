@@ -1,7 +1,7 @@
-#!/usr/bin/env python#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 Single-connection multiplexed SSH client + Windows clipboard FIFO bridge using AsyncSSH.
-Compatible with Python 3.8+.
+Compatible with Python 3.8+ and AsyncSSH 2.x.
 Authenticates once (supports keyboard-interactive and password) and opens two SSH2 channels:
   1. Background exec channel serving ~/.local/state/winclip/{req,res}.fifo on RHEL
   2. Foreground interactive PTY shell
@@ -17,7 +17,7 @@ import signal
 import sys
 import time
 import traceback
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     import asyncssh
@@ -166,9 +166,12 @@ class ConsoleState:
 
 
 class InteractiveClient(asyncssh.SSHClient):
-    def __init__(self) -> None:
-        super().__init__()
-        self._password: Optional[str] = None
+    _password: Optional[str] = None
+    _kbdint_done: bool = False
+    _password_done: bool = False
+
+    def connection_made(self, conn: asyncssh.SSHClientConnection) -> None:
+        self._password = None
         self._kbdint_done = False
         self._password_done = False
 
@@ -314,13 +317,9 @@ async def run(target: str, debug: bool = False) -> None:
         host, port_str = host.rsplit(":", 1)
         port = int(port_str)
 
-    ssh_config_path = os.path.expanduser("~/.ssh/config")
-    config_files = [ssh_config_path] if os.path.exists(ssh_config_path) else ()
-
-    connect_kwargs = {
+    connect_kwargs: Dict[str, Any] = {
         "client_factory": InteractiveClient,
         "keepalive_interval": 30,
-        "config": config_files,
         "known_hosts": None,
         "preferred_auth": ("keyboard-interactive", "password"),
     }
@@ -329,7 +328,8 @@ async def run(target: str, debug: bool = False) -> None:
     if port:
         connect_kwargs["port"] = port
 
-    print(f"Connecting to {user or '(config/default user)'}@{host}...", flush=True)
+    display_user = user if user else os.environ.get("USERNAME", "default")
+    print(f"Connecting to {display_user}@{host}...", flush=True)
 
     async with asyncssh.connect(host, **connect_kwargs) as conn:
         clip_task = asyncio.create_task(clipboard_worker(conn))
