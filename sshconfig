@@ -1,0 +1,6 @@
+Host *
+  ControlMaster auto
+  ControlPath ~/.ssh/cm-%r@%h:%p
+  ControlPersist 8h
+  ServerAliveInterval 60
+  ServerAliveCountMax 3

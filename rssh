@@ -1,0 +1,12 @@
+rssh() {
+  local target="${1:?Usage: rssh user@host}"
+  mkdir -p "$HOME/.local/state"
+
+  # Avoid duplicate bridge processes for the same target host
+  if ! pgrep -f "winclip-bridge ${target}$" >/dev/null 2>&1; then
+    nohup "$HOME/bin/winclip-bridge" "$target" >"$HOME/.local/state/winclip-${target//[@:]/_}.log" 2>&1 &
+    disown
+  fi
+
+  ssh "$target"
+}
