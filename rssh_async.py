@@ -10,7 +10,6 @@ import asyncio
 import asyncssh
 import base64
 import ctypes
-import getpass
 import msvcrt
 import os
 import shutil
@@ -38,6 +37,68 @@ while true; do
   fi
 done
 """
+
+
+def read_secret_win32(prompt: str) -> str:
+    """
+    Read a line from the Windows console using msvcrt.getwch() without echo.
+    Consumes CR/LF cleanly so simulated keyboard macros never leave stray newlines.
+    """
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    chars: list[str] = []
+    while True:
+        ch = msvcrt.getwch()
+        if ch in ("\r", "\n"):
+            # Drain paired '\n' if '\r\n' was injected
+            if ch == "\r" and msvcrt.kbhit():
+                nxt = msvcrt.getwch()
+                if nxt != "\n":
+                    chars.append(nxt)
+            sys.stdout.write("\r\n")
+            sys.stdout.flush()
+            return "".join(chars)
+        if ch == "\x03":  # Ctrl+C
+            raise KeyboardInterrupt
+        if ch in ("\b", "\x7f"):  # Backspace
+            if chars:
+                chars.pop()
+        elif ch in ("\x00", "\xe0"):  # Ignore extended key prefix + scan code
+            if msvcrt.kbhit():
+                msvcrt.getwch()
+        else:
+            chars.append(ch)
+
+
+def read_visible_win32(prompt: str) -> str:
+    """Read an echoed line cleanly from the Windows console."""
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    chars: list[str] = []
+    while True:
+        ch = msvcrt.getwch()
+        if ch in ("\r", "\n"):
+            if ch == "\r" and msvcrt.kbhit():
+                nxt = msvcrt.getwch()
+                if nxt != "\n":
+                    chars.append(nxt)
+            sys.stdout.write("\r\n")
+            sys.stdout.flush()
+            return "".join(chars)
+        if ch == "\x03":
+            raise KeyboardInterrupt
+        if ch in ("\b", "\x7f"):
+            if chars:
+                chars.pop()
+                sys.stdout.write("\b \b")
+                sys.stdout.flush()
+        elif ch in ("\x00", "\xe0"):
+            if msvcrt.kbhit():
+                msvcrt.getwch()
+        else:
+            chars.append(ch)
+            sys.stdout.write(ch)
+            sys.stdout.flush()
 
 
 def get_windows_clipboard_utf8() -> bytes:
@@ -100,15 +161,18 @@ class ConsoleState:
 
 class InteractiveClient(asyncssh.SSHClient):
     def __init__(self) -> None:
-        self._cached_password: str | None = None
+        self._password: str | None = None
+        self._kbdint_done = False
+        self._password_done = False
 
-    def password_auth_requested(self) -> str:
-        if self._cached_password is None:
-            sys.stdout.flush()
-            self._cached_password = getpass.getpass("Password: ")
-        return self._cached_password
+    def _get_password(self, prompt: str = "Password: ") -> str:
+        if self._password is None:
+            self._password = read_secret_win32(prompt)
+        return self._password
 
-    def kbdint_auth_requested(self) -> str:
+    def kbdint_auth_requested(self) -> str | None:
+        if self._kbdint_done:
+            return None
         return ""
 
     def kbdint_challenge_received(self, name, instructions, lang, prompts):
@@ -116,16 +180,23 @@ class InteractiveClient(asyncssh.SSHClient):
             print(name, flush=True)
         if instructions:
             print(instructions, flush=True)
+        if not prompts:
+            return []
+
         responses = []
         for prompt, echo in prompts:
-            sys.stdout.flush()
             if echo:
-                responses.append(input(prompt))
+                responses.append(read_visible_win32(prompt))
             else:
-                pw = getpass.getpass(prompt)
-                self._cached_password = pw
-                responses.append(pw)
+                self._kbdint_done = True
+                responses.append(self._get_password(prompt))
         return responses
+
+    def password_auth_requested(self) -> str | None:
+        if self._password_done:
+            return None
+        self._password_done = True
+        return self._get_password("Password: ")
 
 
 async def clipboard_worker(conn: asyncssh.SSHClientConnection) -> None:
@@ -238,7 +309,7 @@ async def run(target: str, debug: bool = False) -> None:
         "keepalive_interval": 30,
         "config": config_files,
         "known_hosts": None,
-        "preferred_auth": ["keyboard-interactive", "password", "publickey"],
+        "preferred_auth": ["keyboard-interactive", "password"],
     }
     if user:
         connect_kwargs["username"] = user
@@ -256,10 +327,6 @@ async def run(target: str, debug: bool = False) -> None:
                 clip_task.cancel()
     except asyncssh.PermissionDenied as exc:
         print(f"\nAuthentication rejected by {host}: {exc}", file=sys.stderr)
-        print(
-            "Tip: Verify you passed user@host (not just host) and retry with --debug.",
-            file=sys.stderr,
-        )
         sys.exit(1)
 
 
