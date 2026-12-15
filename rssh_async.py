@@ -1,28 +1,25 @@
 #!/usr/bin/env python3
 """
-Multi-tab multiplexed SSH client + Windows clipboard FIFO bridge + SFTP file transfer
-using AsyncSSH over a single authenticated connection.
+AsyncSSH client for RHEL hosts enforcing MaxSessions 1:
+  - Interactive PTY shell (`rssh user@host`)
+  - Single persistent per-host background clipboard FIFO daemon (`--clip-daemon`)
+    spawned automatically via pythonw.exe (no extra terminal window)
+  - Direct SFTP upload/download (`--put` / `--get`)
+  - Credential caching via Windows Credential Manager (`keyring`)
+
 Compatible with Python 3.8+ and AsyncSSH 2.x.
-
-Usage:
-  Interactive shell (starts mux server if none running):
-    python rssh_async.py [user@]host[:port]
-
-  Upload / Download over the active multiplexed connection (no re-login):
-    python rssh_async.py --put <local_path> <remote_path> [user@]host[:port]
-    python rssh_async.py --get <remote_path> <local_path> [user@]host[:port]
 """
 
 import asyncio
 import base64
 import ctypes
 import getpass
-import json
 import msvcrt
 import os
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import time
 import traceback
@@ -77,20 +74,112 @@ EXT_KEYMAP = {
 }
 
 
-def make_pipe_path(account_key: str) -> str:
+def get_state_dir() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    path = os.path.join(base, "rssh_async")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def get_pid_file(account_key: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", account_key.lower())
-    return rf"\\.\pipe\rssh_async_{safe}"
+    return os.path.join(get_state_dir(), f"clip_{safe}.pid")
 
 
-def encode_frame(ftype: bytes, payload: bytes = b"") -> bytes:
-    return ftype + len(payload).to_bytes(4, "big") + payload
+def is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    kernel32 = ctypes.windll.kernel32
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return False
+    try:
+        exit_code = ctypes.c_ulong()
+        if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return exit_code.value == STILL_ACTIVE
+        return False
+    finally:
+        kernel32.CloseHandle(handle)
 
 
-async def read_frame(reader: asyncio.StreamReader) -> Tuple[bytes, bytes]:
-    ftype = await reader.readexactly(1)
-    length = int.from_bytes(await reader.readexactly(4), "big")
-    payload = await reader.readexactly(length) if length > 0 else b""
-    return ftype, payload
+def read_running_daemon_pid(account_key: str) -> Optional[int]:
+    pid_file = get_pid_file(account_key)
+    if not os.path.exists(pid_file):
+        return None
+    try:
+        with open(pid_file, "r", encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+        if is_pid_running(pid):
+            return pid
+    except Exception:
+        pass
+    try:
+        os.remove(pid_file)
+    except OSError:
+        pass
+    return None
+
+
+def stop_clip_daemon(account_key: str) -> None:
+    pid = read_running_daemon_pid(account_key)
+    pid_file = get_pid_file(account_key)
+    if pid is None:
+        print(f"No clipboard daemon running for {account_key}.")
+        return
+    kernel32 = ctypes.windll.kernel32
+    PROCESS_TERMINATE = 0x0001
+    handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+    if handle:
+        try:
+            kernel32.TerminateProcess(handle, 0)
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.remove(pid_file)
+    except OSError:
+        pass
+    print(f"Stopped clipboard daemon for {account_key} (PID {pid}).")
+
+
+def ensure_clip_daemon(target: str, account_key: str, has_secret: bool) -> None:
+    """Spawn one detached background pythonw.exe clipboard daemon per host if not running."""
+    if not has_secret:
+        # Wait until password has been cached at least once so a windowless daemon won't hang on prompt
+        return
+
+    if read_running_daemon_pid(account_key) is not None:
+        return
+
+    py_exe = sys.executable
+    py_dir = os.path.dirname(py_exe)
+    pythonw = os.path.join(py_dir, "pythonw.exe")
+    runner = pythonw if os.path.exists(pythonw) else py_exe
+    script_path = os.path.abspath(__file__)
+
+    DETACHED_PROCESS = 0x00000008
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    CREATE_NO_WINDOW = 0x08000000
+
+    try:
+        proc = subprocess.Popen(
+            [runner, script_path, "--clip-daemon", target],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=DETACHED_PROCESS
+            | CREATE_NEW_PROCESS_GROUP
+            | CREATE_NO_WINDOW,
+            close_fds=True,
+        )
+        with open(get_pid_file(account_key), "w", encoding="utf-8") as fh:
+            fh.write(str(proc.pid))
+    except Exception as exc:
+        print(
+            f"Warning: could not start background clipboard daemon: {exc}",
+            file=sys.stderr,
+        )
 
 
 def get_stored_password(account_key: str, reset: bool = False) -> Optional[str]:
@@ -136,6 +225,7 @@ def read_visible_win32(prompt: str) -> str:
 
 
 def get_windows_clipboard_utf8() -> bytes:
+    """Read CF_UNICODETEXT from the Win32 clipboard and normalize CRLF -> LF."""
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
 
@@ -171,6 +261,8 @@ def get_windows_clipboard_utf8() -> bytes:
 
 
 class ConsoleState:
+    """Manage Win32 console VT processing and raw input mode safely."""
+
     def __init__(self) -> None:
         self.kernel32 = ctypes.windll.kernel32
         self.h_out = self.kernel32.GetStdHandle(-11)
@@ -190,7 +282,12 @@ class ConsoleState:
         self.kernel32.SetConsoleMode(self.h_in, self.orig_in.value)
 
 
-def make_client_factory(account_key: str, initial_secret: Optional[str]):
+def make_client_factory(
+    account_key: str,
+    initial_secret: Optional[str],
+    headless: bool = False,
+    on_authenticated: Optional[Any] = None,
+):
     class InteractiveClient(asyncssh.SSHClient):
         _kbdint_attempts: int = 0
         _password_attempts: int = 0
@@ -206,9 +303,13 @@ def make_client_factory(account_key: str, initial_secret: Optional[str]):
         def auth_completed(self) -> None:
             if self._prompted_new and self._secret:
                 save_stored_password(account_key, self._secret)
+            if on_authenticated is not None:
+                on_authenticated(bool(self._secret))
 
-        def _resolve_secret(self, prompt: str) -> str:
+        def _resolve_secret(self, prompt: str) -> Optional[str]:
             if self._secret is None:
+                if headless:
+                    return None
                 self._secret = read_secret_win32(prompt)
                 self._prompted_new = True
             return self._secret
@@ -226,21 +327,27 @@ def make_client_factory(account_key: str, initial_secret: Optional[str]):
             lang: str,
             prompts: Sequence[Tuple[str, bool]],
         ) -> List[str]:
-            if name:
-                print(name, flush=True)
-            if instructions:
-                print(instructions, flush=True)
+            if not headless:
+                if name:
+                    print(name, flush=True)
+                if instructions:
+                    print(instructions, flush=True)
             if not prompts:
                 return []
 
             responses: List[str] = []
             for prompt, echo in prompts:
                 if echo:
+                    if headless:
+                        return []
                     responses.append(read_visible_win32(prompt))
                 else:
                     if self._kbdint_attempts > 1 and not self._prompted_new:
                         self._secret = None
-                    responses.append(self._resolve_secret(prompt))
+                    sec = self._resolve_secret(prompt)
+                    if sec is None:
+                        return []
+                    responses.append(sec)
             return responses
 
         def password_auth_requested(self) -> Optional[str]:
@@ -254,32 +361,67 @@ def make_client_factory(account_key: str, initial_secret: Optional[str]):
     return InteractiveClient
 
 
-async def clipboard_worker(conn: asyncssh.SSHClientConnection) -> None:
-    """Background SSH2 channel serving ~/.local/state/winclip/{req,res}.fifo."""
-    async with conn.create_process("sh -s", encoding=None) as proc:
-        proc.stdin.write(REMOTE_FIFO_LOOP.encode("utf-8"))
-        proc.stdin.write_eof()
+async def run_clip_daemon(target: str) -> None:
+    """Dedicated single-channel background SSH connection serving the remote clipboard FIFO."""
+    host, account_key, connect_kwargs, _ = build_connect_params(
+        target, reset_pw=False, headless=True
+    )
+    pid_file = get_pid_file(account_key)
+    with open(pid_file, "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
 
+    try:
         while True:
-            line = await proc.stdout.readline()
-            if not line:
-                break
-            if line.strip() == b"GET":
-                clip_bytes = get_windows_clipboard_utf8()
-                b64 = base64.b64encode(clip_bytes) + b"\n"
-                proc.stdin.write(b64)
-                await proc.stdin.drain()
+            try:
+                # Reload secret each reconnect cycle in case Credential Manager was updated
+                _, _, connect_kwargs, has_secret = build_connect_params(
+                    target, reset_pw=False, headless=True
+                )
+                if not has_secret:
+                    return
+
+                async with asyncssh.connect(host, **connect_kwargs) as conn:
+                    async with conn.create_process("sh -s", encoding=None) as proc:
+                        proc.stdin.write(REMOTE_FIFO_LOOP.encode("utf-8"))
+                        proc.stdin.write_eof()
+
+                        while True:
+                            line = await proc.stdout.readline()
+                            if not line:
+                                break
+                            if line.strip() == b"GET":
+                                clip_bytes = get_windows_clipboard_utf8()
+                                b64 = base64.b64encode(clip_bytes) + b"\n"
+                                proc.stdin.write(b64)
+                                await proc.stdin.drain()
+            except asyncssh.PermissionDenied:
+                # Password likely expired/changed; exit cleanly so next interactive login updates it
+                return
+            except Exception:
+                await asyncio.sleep(5.0)
+    finally:
+        try:
+            if os.path.exists(pid_file):
+                with open(pid_file, "r", encoding="utf-8") as fh:
+                    if fh.read().strip() == str(os.getpid()):
+                        os.remove(pid_file)
+        except OSError:
+            pass
 
 
 async def interactive_shell(conn: asyncssh.SSHClientConnection) -> None:
-    """Primary foreground interactive PTY shell with dynamic resize tracking."""
+    """Single-channel interactive PTY shell with dynamic resize tracking."""
     cols, rows = shutil.get_terminal_size((120, 30))
+    term = os.environ.get("TERM", "")
+    if not term or term == "ms-terminal":
+        term = "xterm-256color"
+
     console = ConsoleState()
     console.enter_raw()
 
     try:
         async with conn.create_process(
-            term_type=os.environ.get("TERM", "xterm-256color"),
+            term_type=term,
             term_size=(cols, rows),
             encoding=None,
         ) as proc:
@@ -331,17 +473,18 @@ async def interactive_shell(conn: asyncssh.SSHClientConnection) -> None:
         console.restore()
 
 
-async def handle_sftp_op(
-    conn: asyncssh.SSHClientConnection,
-    meta: Dict[str, Any],
-    writer: asyncio.StreamWriter,
+async def run_sftp(
+    host: str,
+    connect_kwargs: Dict[str, Any],
+    op: str,
+    src: str,
+    dst: str,
 ) -> None:
-    """Execute SFTP put or get over the existing multiplexed SSH2 connection."""
-    op = meta.get("op")
-    local_path = os.path.abspath(os.path.expanduser(str(meta.get("local", ""))))
-    remote_path = str(meta.get("remote", ""))
+    """Run SFTP put/get over a dedicated single-channel connection using stored credentials."""
+    local_path = os.path.abspath(os.path.expanduser(src if op == "put" else dst))
+    remote_path = dst if op == "put" else src
 
-    try:
+    async with asyncssh.connect(host, **connect_kwargs) as conn:
         async with conn.start_sftp_client() as sftp:
             if op == "put":
                 if not os.path.exists(local_path):
@@ -349,302 +492,20 @@ async def handle_sftp_op(
                 if remote_path.endswith("/"):
                     remote_path = remote_path + os.path.basename(local_path)
                 await sftp.put(local_path, remote_path, preserve=True)
-                resp = {"ok": True, "msg": f"Uploaded {local_path} -> {remote_path}"}
-            elif op == "get":
+                print(f"Uploaded {local_path} -> {remote_path}")
+            else:
                 if os.path.isdir(local_path):
                     local_path = os.path.join(local_path, os.path.basename(remote_path))
                 await sftp.get(remote_path, local_path, preserve=True)
-                resp = {"ok": True, "msg": f"Downloaded {remote_path} -> {local_path}"}
-            else:
-                resp = {"ok": False, "msg": f"Unknown SFTP operation: {op}"}
-    except Exception as exc:
-        resp = {"ok": False, "msg": str(exc)}
-
-    writer.write(encode_frame(b"J", json.dumps(resp).encode("utf-8")))
-    await writer.drain()
-
-
-async def handle_mux_client(
-    conn: asyncssh.SSHClientConnection,
-    reader: asyncio.StreamReader,
-    writer: asyncio.StreamWriter,
-) -> None:
-    """Dispatch secondary Named Pipe requests (interactive PTY tab or SFTP transfer)."""
-    try:
-        ftype, payload = await read_frame(reader)
-        if ftype != b"H":
-            writer.write(encode_frame(b"E", b"Invalid mux handshake frame"))
-            await writer.drain()
-            return
-
-        meta = json.loads(payload.decode("utf-8"))
-        op = meta.get("op", "shell")
-
-        if op in ("put", "get"):
-            await handle_sftp_op(conn, meta, writer)
-            return
-
-        cols = int(meta.get("cols", 120))
-        rows = int(meta.get("rows", 30))
-        term = str(meta.get("term", "xterm-256color"))
-
-        async with conn.create_process(
-            term_type=term,
-            term_size=(cols, rows),
-            encoding=None,
-        ) as proc:
-            # Acknowledge PTY channel creation so secondary client knows attach succeeded
-            writer.write(encode_frame(b"O"))
-            await writer.drain()
-
-            stop_event = asyncio.Event()
-
-            async def ssh_to_pipe() -> None:
-                try:
-                    while not stop_event.is_set():
-                        data = await proc.stdout.read(4096)
-                        if not data:
-                            break
-                        writer.write(encode_frame(b"D", data))
-                        await writer.drain()
-                except Exception:
-                    pass
-                finally:
-                    stop_event.set()
-
-            async def pipe_to_ssh() -> None:
-                try:
-                    while not stop_event.is_set():
-                        frame_type, frame_data = await read_frame(reader)
-                        if frame_type == b"D":
-                            proc.stdin.write(frame_data)
-                            await proc.stdin.drain()
-                        elif frame_type == b"R" and len(frame_data) == 4:
-                            new_cols = int.from_bytes(frame_data[:2], "big")
-                            new_rows = int.from_bytes(frame_data[2:], "big")
-                            proc.change_terminal_size(new_cols, new_rows)
-                        elif frame_type == b"Q":
-                            break
-                except Exception:
-                    pass
-                finally:
-                    stop_event.set()
-
-            t1 = asyncio.create_task(ssh_to_pipe())
-            t2 = asyncio.create_task(pipe_to_ssh())
-            await stop_event.wait()
-            t1.cancel()
-            t2.cancel()
-    except Exception as exc:
-        try:
-            writer.write(encode_frame(b"E", str(exc).encode("utf-8")))
-            await writer.drain()
-        except Exception:
-            pass
-    finally:
-        try:
-            writer.close()
-            await writer.wait_closed()
-        except Exception:
-            pass
-
-
-async def open_pipe_streams(
-    pipe_path: str,
-) -> Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
-    loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader()
-    protocol = asyncio.StreamReaderProtocol(reader)
-    try:
-        transport, _ = await loop.create_pipe_connection(lambda: protocol, pipe_path)
-    except (FileNotFoundError, OSError):
-        return None
-    writer = asyncio.StreamWriter(transport, protocol, reader, loop)
-    return reader, writer
-
-
-async def run_sftp_via_mux(
-    pipe_path: str,
-    op: str,
-    src: str,
-    dst: str,
-    fallback_connect: Optional[Tuple[str, Dict[str, Any]]] = None,
-) -> None:
-    """Transfer a file over the active Named Pipe mux, or connect directly if none is open."""
-    local_path = src if op == "put" else dst
-    remote_path = dst if op == "put" else src
-
-    streams = await open_pipe_streams(pipe_path)
-    if streams is not None:
-        reader, writer = streams
-        try:
-            hello = json.dumps(
-                {"op": op, "local": local_path, "remote": remote_path}
-            ).encode("utf-8")
-            writer.write(encode_frame(b"H", hello))
-            await writer.drain()
-            ftype, payload = await read_frame(reader)
-            if ftype != b"J":
-                raise RuntimeError(
-                    f"Unexpected SFTP mux response: {payload.decode('utf-8', 'replace')}"
-                )
-            resp = json.loads(payload.decode("utf-8"))
-            if resp.get("ok"):
-                print(resp.get("msg", "Transfer complete."))
-                return
-            print(f"SFTP error: {resp.get('msg')}", file=sys.stderr)
-            sys.exit(1)
-        finally:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
-
-    if fallback_connect is None:
-        print(
-            "No active multiplexed session found and fallback disabled.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    host, connect_kwargs = fallback_connect
-    async with asyncssh.connect(host, **connect_kwargs) as conn:
-        async with conn.start_sftp_client() as sftp:
-            abs_local = os.path.abspath(os.path.expanduser(local_path))
-            if op == "put":
-                if remote_path.endswith("/"):
-                    remote_path = remote_path + os.path.basename(abs_local)
-                await sftp.put(abs_local, remote_path, preserve=True)
-                print(f"Uploaded {abs_local} -> {remote_path}")
-            else:
-                if os.path.isdir(abs_local):
-                    abs_local = os.path.join(abs_local, os.path.basename(remote_path))
-                await sftp.get(remote_path, abs_local, preserve=True)
-                print(f"Downloaded {remote_path} -> {abs_local}")
-
-
-async def attach_existing_mux(pipe_path: str) -> bool:
-    """Attach to an existing rssh_async Named Pipe server if one is active."""
-    streams = await open_pipe_streams(pipe_path)
-    if streams is None:
-        return False
-
-    stream_reader, stream_writer = streams
-    cols, rows = shutil.get_terminal_size((120, 30))
-    hello = json.dumps(
-        {
-            "op": "shell",
-            "cols": cols,
-            "rows": rows,
-            "term": os.environ.get("TERM", "xterm-256color"),
-        }
-    ).encode("utf-8")
-
-    try:
-        stream_writer.write(encode_frame(b"H", hello))
-        await stream_writer.drain()
-        ack_type, ack_payload = await asyncio.wait_for(
-            read_frame(stream_reader), timeout=5.0
-        )
-        if ack_type == b"E":
-            print(
-                f"Warning: mux attach rejected ({ack_payload.decode('utf-8', 'replace')}); opening new connection...",
-                file=sys.stderr,
-            )
-            stream_writer.close()
-            return False
-        if ack_type != b"O":
-            stream_writer.close()
-            return False
-    except Exception:
-        try:
-            stream_writer.close()
-        except Exception:
-            pass
-        return False
-
-    console = ConsoleState()
-    console.enter_raw()
-    stop_event = asyncio.Event()
-
-    try:
-
-        async def pipe_to_stdout() -> None:
-            out = sys.stdout.buffer
-            try:
-                while not stop_event.is_set():
-                    frame_type, data = await read_frame(stream_reader)
-                    if frame_type == b"D":
-                        out.write(data)
-                        out.flush()
-                    elif frame_type == b"E":
-                        sys.stderr.write(
-                            f"\r\n[mux error: {data.decode('utf-8', 'replace')}]\r\n"
-                        )
-                        sys.stderr.flush()
-                        break
-                    else:
-                        break
-            except asyncio.IncompleteReadError:
-                pass
-            except Exception as exc:
-                sys.stderr.write(f"\r\n[mux read error: {exc}]\r\n")
-                sys.stderr.flush()
-            finally:
-                stop_event.set()
-
-        async def watch_resize() -> None:
-            last_size = (cols, rows)
-            while not stop_event.is_set():
-                cur_size = shutil.get_terminal_size(last_size)
-                if cur_size != last_size:
-                    last_size = cur_size
-                    payload = cur_size[0].to_bytes(2, "big") + cur_size[1].to_bytes(
-                        2, "big"
-                    )
-                    stream_writer.write(encode_frame(b"R", payload))
-                    await stream_writer.drain()
-                await asyncio.sleep(0.25)
-
-        async def stdin_to_pipe() -> None:
-            while not stop_event.is_set():
-                if msvcrt.kbhit():
-                    ch = msvcrt.getch()
-                    if ch in (b"\x00", b"\xe0") and msvcrt.kbhit():
-                        seq = EXT_KEYMAP.get(msvcrt.getch())
-                        if seq:
-                            stream_writer.write(encode_frame(b"D", seq))
-                            await stream_writer.drain()
-                        continue
-                    stream_writer.write(encode_frame(b"D", ch))
-                    await stream_writer.drain()
-                else:
-                    await asyncio.sleep(0.005)
-
-        tasks = [
-            asyncio.create_task(pipe_to_stdout()),
-            asyncio.create_task(watch_resize()),
-            asyncio.create_task(stdin_to_pipe()),
-        ]
-        await stop_event.wait()
-        for t in tasks:
-            t.cancel()
-    finally:
-        console.restore()
-        try:
-            stream_writer.write(encode_frame(b"Q"))
-            await stream_writer.drain()
-            stream_writer.close()
-        except Exception:
-            pass
-
-    return True
+                print(f"Downloaded {remote_path} -> {local_path}")
 
 
 def build_connect_params(
-    target: str, reset_pw: bool = False
-) -> Tuple[str, str, str, Dict[str, Any]]:
+    target: str,
+    reset_pw: bool = False,
+    headless: bool = False,
+    on_authenticated: Optional[Any] = None,
+) -> Tuple[str, str, Dict[str, Any], bool]:
     user: Optional[str] = None
     port: Optional[int] = None
     host = target
@@ -656,12 +517,16 @@ def build_connect_params(
         port = int(port_str)
 
     account_key = f"{user or os.environ.get('USERNAME', 'default')}@{host}"
-    pipe_path = make_pipe_path(account_key)
     stored_secret = get_stored_password(account_key, reset=reset_pw)
 
     ssh_config_path = os.path.expanduser("~/.ssh/config")
     connect_kwargs: Dict[str, Any] = {
-        "client_factory": make_client_factory(account_key, stored_secret),
+        "client_factory": make_client_factory(
+            account_key,
+            stored_secret,
+            headless=headless,
+            on_authenticated=on_authenticated,
+        ),
         "keepalive_interval": 30,
         "known_hosts": None,
     }
@@ -672,13 +537,15 @@ def build_connect_params(
     if port:
         connect_kwargs["port"] = port
 
-    return host, account_key, pipe_path, connect_kwargs
+    return host, account_key, connect_kwargs, bool(stored_secret)
 
 
 async def run(argv: List[str]) -> None:
     debug_flag = "--debug" in argv
     reset_flag = "--reset-pw" in argv
-    no_mux_flag = "--no-mux" in argv
+    daemon_flag = "--clip-daemon" in argv
+    stop_flag = "--clip-stop" in argv
+    no_clip_flag = "--no-clip" in argv
 
     if debug_flag:
         asyncssh.set_debug_level(2)
@@ -691,7 +558,13 @@ async def run(argv: List[str]) -> None:
     i = 0
     while i < len(argv):
         tok = argv[i]
-        if tok in ("--debug", "--reset-pw", "--no-mux"):
+        if tok in (
+            "--debug",
+            "--reset-pw",
+            "--clip-daemon",
+            "--clip-stop",
+            "--no-clip",
+        ):
             i += 1
         elif tok in ("--put", "--get"):
             if i + 2 >= len(argv):
@@ -711,7 +584,8 @@ async def run(argv: List[str]) -> None:
     if not positional:
         print(
             "Usage:\n"
-            "  python rssh_async.py [--debug] [--reset-pw] [--no-mux] [user@]host[:port]\n"
+            "  python rssh_async.py [--debug] [--reset-pw] [--no-clip] [user@]host[:port]\n"
+            "  python rssh_async.py --clip-stop [user@]host[:port]\n"
             "  python rssh_async.py --put <local> <remote> [user@]host[:port]\n"
             "  python rssh_async.py --get <remote> <local> [user@]host[:port]",
             file=sys.stderr,
@@ -719,53 +593,39 @@ async def run(argv: List[str]) -> None:
         sys.exit(1)
 
     target = positional[0]
-    host, account_key, pipe_path, connect_kwargs = build_connect_params(
-        target, reset_pw=reset_flag
+
+    if daemon_flag:
+        await run_clip_daemon(target)
+        return
+
+    _, account_key, _, _ = build_connect_params(target, reset_pw=False)
+    if stop_flag:
+        stop_clip_daemon(account_key)
+        return
+
+    if reset_flag:
+        stop_clip_daemon(account_key)
+
+    def after_auth(has_secret: bool) -> None:
+        if not no_clip_flag:
+            ensure_clip_daemon(target, account_key, has_secret)
+
+    host, account_key, connect_kwargs, has_secret = build_connect_params(
+        target,
+        reset_pw=reset_flag,
+        on_authenticated=after_auth,
     )
 
     if sftp_op and sftp_src and sftp_dst:
-        await run_sftp_via_mux(
-            pipe_path,
-            sftp_op,
-            sftp_src,
-            sftp_dst,
-            fallback_connect=(host, connect_kwargs),
-        )
+        await run_sftp(host, connect_kwargs, sftp_op, sftp_src, sftp_dst)
         return
 
-    if not no_mux_flag and not reset_flag:
-        if await attach_existing_mux(pipe_path):
-            return
+    if not no_clip_flag and has_secret:
+        ensure_clip_daemon(target, account_key, has_secret)
 
     print(f"Connecting to {account_key}...", flush=True)
-
-    loop = asyncio.get_running_loop()
     async with asyncssh.connect(host, **connect_kwargs) as conn:
-        clip_task = asyncio.create_task(clipboard_worker(conn))
-        pipe_servers = []
-        if not no_mux_flag:
-            try:
-                pipe_servers = await loop.start_serving_pipe(
-                    lambda: asyncio.StreamReaderProtocol(
-                        asyncio.StreamReader(),
-                        client_connected_cb=lambda r, w: asyncio.create_task(
-                            handle_mux_client(conn, r, w)
-                        ),
-                    ),
-                    pipe_path,
-                )
-            except OSError as exc:
-                print(
-                    f"Warning: could not start mux pipe ({exc}); continuing single-session.",
-                    file=sys.stderr,
-                )
-
-        try:
-            await interactive_shell(conn)
-        finally:
-            clip_task.cancel()
-            for srv in pipe_servers:
-                srv.close()
+        await interactive_shell(conn)
 
 
 def main() -> None:
