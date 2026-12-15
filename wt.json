@@ -1,0 +1,11 @@
+{
+  "name": "RHEL (rssh)",
+  "commandline": "powershell.exe -NoExit -Command \"rssh user@your-rhel-server\"",
+  "colorScheme": "Tokyo Night Dark",
+  "font": {
+    "face": "JetBrainsMono Nerd Font",
+    "size": 11
+  },
+  "startingDirectory": "%USERPROFILE%",
+  "suppressApplicationTitle": false
+}
