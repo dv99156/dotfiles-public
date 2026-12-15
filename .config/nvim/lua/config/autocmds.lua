@@ -160,3 +160,25 @@ vim.api.nvim_create_autocmd({ "BufAdd", "BufDelete", "WinNew", "WinClosed", "Tab
     )
   end,
 })
+vim.api.nvim_create_autocmd({ "BufWritePost", "WinClosed" }, {
+  group = vim.api.nvim_create_augroup("AutoSavePersistenceSession", { clear = true }),
+  callback = function()
+    if vim.g.switching_project or vim.fn.argc() > 0 then
+      return
+    end
+    local cwd = vim.fn.getcwd()
+    local has_project_buf = false
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].buflisted and vim.bo[buf].buftype == "" then
+        local name = vim.api.nvim_buf_get_name(buf)
+        if name ~= "" and name:find(cwd, 1, true) == 1 then
+          has_project_buf = true
+          break
+        end
+      end
+    end
+    if has_project_buf then
+      require("persistence").save()
+    end
+  end,
+})

@@ -27,3 +27,10 @@ rm -rf /tmp/nvim-bundle
 
 BLINK_SO=$(find ~/.local/share/nvim -name "libblink_cmp_fuzzy.so" 2>/dev/null | head -n 1)
 ~/.local/bin/patchelf --force-rpath --set-rpath "$HOME/.local/opt/nvim-glibc/lib" "$BLINK_SO"
+
+{
+  "copyOnSelect": false,
+  "actions": [
+    { "command": "paste", "keys": "ctrl+shift+v" }
+  ]
+}

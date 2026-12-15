@@ -26,7 +26,6 @@
 -- vim.opt.clipboard = "unnamedplus"
 vim.opt.sessionoptions = {
   "buffers",
-  "curdir",
   "folds",
   "globals",
   "help",
@@ -72,14 +71,18 @@ else
   -- Linux / RHEL / SSH (works even in headless --remote-ui where SSH_TTY is unset on server)
   local osc52 = require("vim.ui.clipboard.osc52")
   vim.g.clipboard = {
-    name = "OSC 52",
+    name = "OSC52-Copy-Only",
     copy = {
       ["+"] = osc52.copy("+"),
       ["*"] = osc52.copy("*"),
     },
     paste = {
-      ["+"] = osc52.paste("+"),
-      ["*"] = osc52.paste("*"),
+      ["+"] = function()
+        return { vim.fn.split(vim.fn.getreg(""), "\n"), vim.fn.getregtype("") }
+      end,
+      ["*"] = function()
+        return { vim.fn.split(vim.fn.getreg(""), "\n"), vim.fn.getregtype("") }
+      end,
     },
   }
 end
