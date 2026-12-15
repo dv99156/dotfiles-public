@@ -2,14 +2,14 @@
 """
 Single-connection multiplexed SSH client + Windows clipboard FIFO bridge using AsyncSSH.
 Compatible with Python 3.8+ and AsyncSSH 2.x.
-Authenticates once (supports keyboard-interactive and password) and opens two SSH2 channels:
-  1. Background exec channel serving ~/.local/state/winclip/{req,res}.fifo on RHEL
-  2. Foreground interactive PTY shell
+Supports automatic password retrieval via Windows Credential Manager (keyring),
+RSSH_PASSWORD env var, or interactive prompt fallback.
 """
 
 import asyncio
 import base64
 import ctypes
+import getpass
 import msvcrt
 import os
 import shutil
@@ -26,6 +26,13 @@ except ImportError as exc:
         f"Error: asyncssh is not installed in {sys.executable}: {exc}", file=sys.stderr
     )
     sys.exit(1)
+
+try:
+    import keyring  # Optional: uses Windows Credential Manager when installed
+except ImportError:
+    keyring = None
+
+SERVICE_NAME = "rssh_async"
 
 REMOTE_FIFO_LOOP = r"""
 set -eu
@@ -49,62 +56,50 @@ done
 """
 
 
+def get_stored_password(account_key: str, reset: bool = False) -> Optional[str]:
+    """Retrieve password from RSSH_PASSWORD env var or Windows Credential Manager."""
+    env_pw = os.environ.get("RSSH_PASSWORD")
+    if env_pw and not reset:
+        return env_pw
+
+    if keyring is not None:
+        if reset:
+            try:
+                keyring.delete_password(SERVICE_NAME, account_key)
+            except Exception:
+                pass
+            return None
+        try:
+            return keyring.get_password(SERVICE_NAME, account_key)
+        except Exception:
+            return None
+    return None
+
+
+def save_stored_password(account_key: str, password: str) -> None:
+    """Persist password in Windows Credential Manager if keyring is available."""
+    if keyring is not None and password:
+        try:
+            keyring.set_password(SERVICE_NAME, account_key, password)
+        except Exception as exc:
+            print(
+                f"Warning: could not save password to Credential Manager: {exc}",
+                file=sys.stderr,
+            )
+
+
 def read_secret_win32(prompt: str) -> str:
     """Read a secret line from the Windows console without echo."""
-    sys.stdout.write(prompt)
     sys.stdout.flush()
-    chars: List[str] = []
-    while True:
-        ch = msvcrt.getwch()
-        if ch in ("\r", "\n"):
-            if ch == "\r" and msvcrt.kbhit():
-                nxt = msvcrt.getwch()
-                if nxt != "\n":
-                    chars.append(nxt)
-            sys.stdout.write("\r\n")
-            sys.stdout.flush()
-            return "".join(chars)
-        if ch == "\x03":
-            raise KeyboardInterrupt
-        if ch in ("\b", "\x7f"):
-            if chars:
-                chars.pop()
-        elif ch in ("\x00", "\xe0"):
-            if msvcrt.kbhit():
-                msvcrt.getwch()
-        else:
-            chars.append(ch)
+    sys.stderr.flush()
+    return getpass.getpass(prompt)
 
 
 def read_visible_win32(prompt: str) -> str:
     """Read an echoed line cleanly from the Windows console."""
     sys.stdout.write(prompt)
     sys.stdout.flush()
-    chars: List[str] = []
-    while True:
-        ch = msvcrt.getwch()
-        if ch in ("\r", "\n"):
-            if ch == "\r" and msvcrt.kbhit():
-                nxt = msvcrt.getwch()
-                if nxt != "\n":
-                    chars.append(nxt)
-            sys.stdout.write("\r\n")
-            sys.stdout.flush()
-            return "".join(chars)
-        if ch == "\x03":
-            raise KeyboardInterrupt
-        if ch in ("\b", "\x7f"):
-            if chars:
-                chars.pop()
-                sys.stdout.write("\b \b")
-                sys.stdout.flush()
-        elif ch in ("\x00", "\xe0"):
-            if msvcrt.kbhit():
-                msvcrt.getwch()
-        else:
-            chars.append(ch)
-            sys.stdout.write(ch)
-            sys.stdout.flush()
+    return sys.stdin.readline().rstrip("\r\n")
 
 
 def get_windows_clipboard_utf8() -> bytes:
@@ -165,54 +160,71 @@ class ConsoleState:
         self.kernel32.SetConsoleMode(self.h_in, self.orig_in.value)
 
 
-class InteractiveClient(asyncssh.SSHClient):
-    _password: Optional[str] = None
-    _kbdint_done: bool = False
-    _password_done: bool = False
+def make_client_factory(account_key: str, initial_secret: Optional[str]):
+    """Bind the credential lookup key and preloaded secret into the SSHClient class."""
 
-    def connection_made(self, conn: asyncssh.SSHClientConnection) -> None:
-        self._password = None
-        self._kbdint_done = False
-        self._password_done = False
+    class InteractiveClient(asyncssh.SSHClient):
+        _kbdint_attempts: int = 0
+        _password_attempts: int = 0
+        _secret: Optional[str] = initial_secret
+        _prompted_new: bool = False
 
-    def _get_password(self, prompt: str = "Password: ") -> str:
-        if self._password is None:
-            self._password = read_secret_win32(prompt)
-        return self._password
+        def connection_made(self, conn: asyncssh.SSHClientConnection) -> None:
+            self._kbdint_attempts = 0
+            self._password_attempts = 0
+            self._secret = initial_secret
+            self._prompted_new = False
 
-    def kbdint_auth_requested(self) -> Optional[str]:
-        if self._kbdint_done:
-            return None
-        return ""
+        def auth_completed(self) -> None:
+            if self._prompted_new and self._secret:
+                save_stored_password(account_key, self._secret)
 
-    def kbdint_challenge_received(
-        self,
-        name: str,
-        instructions: str,
-        lang: str,
-        prompts: Sequence[Tuple[str, bool]],
-    ) -> List[str]:
-        if name:
-            print(name, flush=True)
-        if instructions:
-            print(instructions, flush=True)
-        if not prompts:
-            return []
+        def _resolve_secret(self, prompt: str) -> str:
+            if self._secret is None:
+                self._secret = read_secret_win32(prompt)
+                self._prompted_new = True
+            return self._secret
 
-        responses: List[str] = []
-        for prompt, echo in prompts:
-            if echo:
-                responses.append(read_visible_win32(prompt))
-            else:
-                self._kbdint_done = True
-                responses.append(self._get_password(prompt))
-        return responses
+        def kbdint_auth_requested(self) -> Optional[str]:
+            if self._kbdint_attempts >= 3:
+                return None
+            self._kbdint_attempts += 1
+            return ""
 
-    def password_auth_requested(self) -> Optional[str]:
-        if self._password_done:
-            return None
-        self._password_done = True
-        return self._get_password("Password: ")
+        def kbdint_challenge_received(
+            self,
+            name: str,
+            instructions: str,
+            lang: str,
+            prompts: Sequence[Tuple[str, bool]],
+        ) -> List[str]:
+            if name:
+                print(name, flush=True)
+            if instructions:
+                print(instructions, flush=True)
+            if not prompts:
+                return []
+
+            responses: List[str] = []
+            for prompt, echo in prompts:
+                if echo:
+                    responses.append(read_visible_win32(prompt))
+                else:
+                    # If stored password failed on round 1, fall back to interactive prompt
+                    if self._kbdint_attempts > 1 and not self._prompted_new:
+                        self._secret = None
+                    responses.append(self._resolve_secret(prompt))
+            return responses
+
+        def password_auth_requested(self) -> Optional[str]:
+            if self._password_attempts >= 2:
+                return None
+            self._password_attempts += 1
+            if self._password_attempts > 1 and not self._prompted_new:
+                self._secret = None
+            return self._resolve_secret("Password: ")
+
+    return InteractiveClient
 
 
 async def clipboard_worker(conn: asyncssh.SSHClientConnection) -> None:
@@ -303,7 +315,7 @@ async def interactive_shell(conn: asyncssh.SSHClientConnection) -> None:
         console.restore()
 
 
-async def run(target: str, debug: bool = False) -> None:
+async def run(target: str, debug: bool = False, reset_pw: bool = False) -> None:
     if debug:
         asyncssh.set_debug_level(2)
 
@@ -317,19 +329,23 @@ async def run(target: str, debug: bool = False) -> None:
         host, port_str = host.rsplit(":", 1)
         port = int(port_str)
 
+    account_key = f"{user or os.environ.get('USERNAME', 'default')}@{host}"
+    stored_secret = get_stored_password(account_key, reset=reset_pw)
+
+    ssh_config_path = os.path.expanduser("~/.ssh/config")
     connect_kwargs: Dict[str, Any] = {
-        "client_factory": InteractiveClient,
+        "client_factory": make_client_factory(account_key, stored_secret),
         "keepalive_interval": 30,
         "known_hosts": None,
-        "preferred_auth": ("keyboard-interactive", "password"),
     }
+    if os.path.exists(ssh_config_path):
+        connect_kwargs["config"] = ssh_config_path
     if user:
         connect_kwargs["username"] = user
     if port:
         connect_kwargs["port"] = port
 
-    display_user = user if user else os.environ.get("USERNAME", "default")
-    print(f"Connecting to {display_user}@{host}...", flush=True)
+    print(f"Connecting to {account_key}...", flush=True)
 
     async with asyncssh.connect(host, **connect_kwargs) as conn:
         clip_task = asyncio.create_task(clipboard_worker(conn))
@@ -340,17 +356,21 @@ async def run(target: str, debug: bool = False) -> None:
 
 
 def main() -> None:
-    args = [a for a in sys.argv[1:] if a != "--debug"]
+    flags = {"--debug", "--reset-pw"}
+    args = [a for a in sys.argv[1:] if a not in flags]
     debug_flag = "--debug" in sys.argv[1:]
+    reset_flag = "--reset-pw" in sys.argv[1:]
+
     if not args:
         print(
-            "Usage: python rssh_async.py [--debug] [user@]host[:port]", file=sys.stderr
+            "Usage: python rssh_async.py [--debug] [--reset-pw] [user@]host[:port]",
+            file=sys.stderr,
         )
         sys.exit(1)
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
-        asyncio.run(run(args[0], debug=debug_flag))
+        asyncio.run(run(args[0], debug=debug_flag, reset_pw=reset_flag))
     except asyncssh.PermissionDenied as exc:
         print(f"\nAuthentication rejected: {exc}", file=sys.stderr)
         sys.exit(1)
