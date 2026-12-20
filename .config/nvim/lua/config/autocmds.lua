@@ -182,3 +182,52 @@ vim.api.nvim_create_autocmd({ "BufWritePost", "WinClosed" }, {
     end
   end,
 })
+
+-- Terminal output is hard-wrapped into separate buffer rows at the terminal width.
+-- When yanking from a terminal, rejoin rows that fill the full width (soft-wrapped)
+-- so pasted text keeps its original long lines instead of gaining line breaks.
+vim.api.nvim_create_autocmd("TextYankPost", {
+  group = vim.api.nvim_create_augroup("term_unwrap_yank", { clear = true }),
+  callback = function(ev)
+    local buf = ev.buf
+    local e = vim.v.event
+    if vim.bo[buf].buftype ~= "terminal" or e.operator ~= "y" or e.regtype:sub(1, 1) == "\22" then
+      return
+    end
+    local win = vim.api.nvim_get_current_win()
+    local info = vim.fn.getwininfo(win)[1]
+    local cols = info.width - info.textoff
+    local srow = vim.api.nvim_buf_get_mark(buf, "[")[1]
+    local erow = vim.api.nvim_buf_get_mark(buf, "]")[1]
+    local rows = vim.api.nvim_buf_get_lines(buf, srow - 1, erow, false)
+    if #rows == 0 then
+      return
+    end
+    -- The pty width can lag the window width, so infer it from the widest nearby row
+    local widest = 0
+    for _, l in ipairs(vim.api.nvim_buf_get_lines(buf, math.max(srow - 200, 0), erow + 200, false)) do
+      widest = math.max(widest, vim.fn.strdisplaywidth(l))
+    end
+    cols = math.min(cols, widest)
+    if cols == 0 then
+      return
+    end
+    local out, changed = { e.regcontents[1] }, false
+    for i = 2, #e.regcontents do
+      if rows[i - 1] and vim.fn.strdisplaywidth(rows[i - 1]) >= cols then
+        out[#out] = out[#out] .. e.regcontents[i]
+        changed = true
+      else
+        out[#out + 1] = e.regcontents[i]
+      end
+    end
+    if not changed then
+      return
+    end
+    local regtype = e.regtype == "V" and "V" or "v"
+    vim.fn.setreg(e.regname ~= "" and e.regname or '"', out, regtype)
+    if e.regname == "" and vim.o.clipboard:find("unnamedplus") then
+      vim.fn.setreg("+", out, regtype)
+    end
+  end,
+})
