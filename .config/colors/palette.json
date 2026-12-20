@@ -1,0 +1,10 @@
+{
+  "style": "night",
+  "colors": {
+    "bg": "#0a0b10",
+    "bg_dark": "#06070a",
+    "bg_float": "#0a0b10",
+    "bg_sidebar": "#0a0b10",
+    "comment": "#7a85b8"
+  }
+}

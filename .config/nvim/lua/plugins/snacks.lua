@@ -1,4 +1,3 @@
--- ~/.config/nvim/lua/plugins/snacks.lua
 return {
   "folke/snacks.nvim",
   init = function()
@@ -16,6 +15,17 @@ return {
     })
   end,
   opts = {
+    -- Keep indent guides and scope scanning out of terminal buffers
+    indent = {
+      filter = function(buf)
+        return vim.bo[buf].buftype ~= "terminal"
+      end,
+    },
+    scope = {
+      filter = function(buf)
+        return vim.bo[buf].buftype ~= "terminal"
+      end,
+    },
     picker = {
       enabled = true,
       sources = {

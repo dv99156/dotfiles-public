@@ -1,25 +1,34 @@
+-- Colors come from ~/.config/colors/palette.json, shared with bat (see config/bat_theme.lua)
+local function read_palette()
+  local path = (vim.env.XDG_CONFIG_HOME or vim.fn.expand("~/.config")) .. "/colors/palette.json"
+  local ok, palette = pcall(function()
+    return vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
+  end)
+  return ok and palette or {}
+end
+
+local palette = read_palette()
+
 return {
   {
     "folke/tokyonight.nvim",
     lazy = false,
     priority = 1000,
     opts = {
-      style = "night", -- "storm", "moon", "night", or "day"
+      style = palette.style or "night",
       transparent = false,
       terminal_colors = true,
       on_colors = function(colors)
-        colors.bg = "#0a0b10"
-        colors.bg_dark = "#06070a"
-        colors.bg_float = "#0a0b10"
-        colors.bg_sidebar = "#0a0b10"
-        colors.comment = "#7a85b8"
+        for name, value in pairs(palette.colors or {}) do
+          colors[name] = value
+        end
       end,
     },
   },
   {
     "LazyVim/LazyVim",
     opts = {
-      colorscheme = "tokyonight-night",
+      colorscheme = "tokyonight-" .. (palette.style or "night"),
     },
   },
 }
