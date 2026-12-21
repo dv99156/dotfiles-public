@@ -5,7 +5,11 @@
 
 local function set_transparent_bg()
   for _, group in ipairs({ "Normal", "NormalNC", "NormalFloat", "SignColumn", "EndOfBuffer" }) do
-    vim.api.nvim_set_hl(0, group, { bg = "none", ctermbg = "none" })
+    -- nvim_set_hl replaces the whole group: start from its current attributes so the text color survives
+    -- (bat's default text color comes from Normal)
+    local hl = vim.api.nvim_get_hl(0, { name = group, link = false })
+    hl.bg, hl.ctermbg = nil, nil
+    vim.api.nvim_set_hl(0, group, hl)
   end
 end
 
