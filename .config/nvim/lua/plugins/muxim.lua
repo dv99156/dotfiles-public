@@ -7,14 +7,45 @@ local function muxim_key(key)
   end
 end
 
+-- Git repos directly in ~ and ~/projects: <leader>ms offers them even with no session running
+local function projects()
+  local dirs = {}
+  for _, pattern in ipairs({ "~/*/.git", "~/projects/*/.git" }) do
+    for _, git in ipairs(vim.fn.glob(pattern, true, true)) do
+      dirs[#dirs + 1] = vim.fn.fnamemodify(git, ":h")
+    end
+  end
+  return dirs
+end
+
+-- Start (or attach to) the session of any folder
+local function new_session()
+  vim.ui.input({
+    prompt = "New session in: ",
+    default = vim.fn.getcwd() .. "/",
+    completion = "dir",
+  }, function(dir)
+    if not dir or dir == "" then
+      return
+    end
+    dir = vim.fn.fnamemodify(dir, ":p")
+    if vim.fn.isdirectory(dir) == 0 then
+      vim.notify("Not a folder: " .. dir, vim.log.levels.ERROR)
+      return
+    end
+    require("muxim.server").open(dir)
+  end)
+end
+
 return {
   {
     "Jonathan-Rowles/muxim",
     lazy = false,
-    opts = {},
+    opts = { projects = projects },
     keys = {
       { "<leader>m", group = "muxim" },
       { "<leader>ms", muxim_key("s"), desc = "Sessions" },
+      { "<leader>mN", new_session, desc = "New Session" },
       { "<leader>mw", muxim_key("w"), desc = "Windows" },
       { "<leader>mc", muxim_key("c"), desc = "New Terminal Window" },
       { "<leader>mt", muxim_key("t"), desc = "Toggle Terminal" },
